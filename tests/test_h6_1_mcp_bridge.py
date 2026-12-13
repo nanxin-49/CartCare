@@ -74,8 +74,8 @@ def test_unknown_tool_is_rejected(bridge):
 def test_tool_outside_the_whitelist_is_rejected(bridge):
     http, _, _ = bridge
     # A helper tool exists in the registry but is not part of the MCP surface.
-    response = http.post("/internal/tool-call", json={"tool": "lookup_error_code",
-                                                       "args": {"error_code": "401"}})
+    response = http.post("/internal/tool-call", json={"tool": "compare_amounts",
+                                                       "args": {"amount_a": 1, "amount_b": 2}})
     assert response.status_code == 403
     assert response.json()["detail"]["error_code"] == "tool_not_exposed"
 
