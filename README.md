@@ -51,7 +51,7 @@ uv run python scripts/start_demo.py --open-console --open-trace
 
 任务成功要求工具、参数、业务结果、拒绝与交接等检查同时通过。完整组有 6 条、关闭组有 3 条仅因拒绝措辞检查未通过，免责声明也可能触发该规则。单次小样本对比无法确定开关对成功率的影响。
 
-这是开发集上的演示数据，不是生产指标。评测直接调用 `SupportRuntime`，使用真实模型、独立 Chroma HTTP 服务和模拟业务后端，未覆盖 `/chat` 与 Memory。评测代码、数据集、逐条结果与账本保存在本地。
+这是开发集上的演示数据，不是生产指标。评测直接调用 `SupportRuntime`，使用真实模型、独立 Chroma HTTP 服务和模拟业务后端，未覆盖 `/chat` 与 Memory。评测代码、数据集、逐条结果与账本保存在本地。评测时的代码版本是 `e4cefda`，早于移除 `lookup_error_code`、`build_diagnostic_plan` 两个旧工具的清理提交；清理后的工具面尚未重新评测。
 
 ## 验证
 

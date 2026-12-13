@@ -30,11 +30,7 @@ logger = logging.getLogger(__name__)
 # ── 数据结构 ──────────────────────────────────────────────────────────────────
 
 class AgentType(Enum):
-    SUPPORT = "support"      # Production single topology; never a specialist dispatch target.
-    GENERAL   = "general"    # 通用客服
-    TECHNICAL = "technical"  # 技术支持
-    BILLING   = "billing"    # 账单/退款
-    ESCALATION = "escalation" # 人工升级与交接
+    SUPPORT = "support"      # Production single topology; no specialist dispatch.
 
 
 @dataclass(frozen=True)
@@ -78,11 +74,10 @@ def _env_int(name: str, default: int, legacy: str | None = None) -> int:
 
 @dataclass
 class AgentStats:
-    """Agent 运行时统计，供 Monitor 和路由决策使用。"""
+    """Agent 运行时统计，供 Monitor 读取。"""
     total:     int   = 0
     success:   int   = 0
     total_ms:  float = 0.0
-    monitor_penalty: float = 0.0
 
     @property
     def success_rate(self) -> float:
@@ -91,12 +86,6 @@ class AgentStats:
     @property
     def avg_ms(self) -> float:
         return self.total_ms / self.total if self.total else 0.0
-
-    def routing_score(self) -> float:
-        """路由评分：成功率高、延迟低的 Agent 得分高。"""
-        latency_score = 1.0 / (1.0 + self.avg_ms / 1000)
-        base_score = self.success_rate * 0.7 + latency_score * 0.3
-        return base_score * max(0.0, 1.0 - self.monitor_penalty)
 
 
 @dataclass
@@ -193,13 +182,11 @@ class BaseAgent:
             ms = (time.monotonic() - t0) * 1000
             self.stats.success += 1
             self.stats.total_ms += ms
-            escalate = self._needs_escalation(content)
             return AgentResponse(
                 agent_type=self.agent_type,
                 content=content,
                 success=True,
                 latency_ms=ms,
-                escalate=escalate,
                 tools_used=list(self._last_tools_used),
                 tool_traces=list(self._last_tool_traces),
                 stop_reason=self._last_stop_reason.value,
@@ -462,15 +449,14 @@ class BaseAgent:
                 # Deterministic helper outputs only; never retain raw context or prompts.
                 helper_result = None
                 if name in {
-                    "inspect_request_context", "suggest_required_fields", "lookup_error_code",
-                    "build_diagnostic_plan", "check_billing_fields", "compare_amounts",
+                    "inspect_request_context", "suggest_required_fields",
+                    "check_billing_fields", "compare_amounts",
                     "create_handoff_summary",
                 } and isinstance(result, dict):
                     helper_result = {key: result[key] for key in (
                         "intent", "intent_group", "urgency", "intent_confidence", "entities",
                         "context_available", "requested_focus", "required_fields", "known_entities",
-                        "error_code", "meaning", "next_steps", "server_log_checked", "environment",
-                        "reproduced", "diagnostic_steps", "fields", "missing_fields",
+                        "error_code", "fields", "missing_fields",
                         "can_confirm_refund", "reason", "success", "error", "amount_a", "amount_b",
                         "difference", "interpretation", "request_id", "sensitive_data_required",
                     ) if key in result}
@@ -706,8 +692,3 @@ class BaseAgent:
             "available_entities": req.entities or {},
         }
         return json.dumps(packet, ensure_ascii=False)
-
-    def _needs_escalation(self, content: str) -> bool:
-        """检测 Agent 是否建议升级（简单关键词检测）。"""
-        keywords = ["转人工", "人工客服", "escalate", "specialist", "无法处理"]
-        return any(kw in content for kw in keywords)

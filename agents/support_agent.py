@@ -7,7 +7,7 @@ import time
 
 from anthropic import AsyncAnthropic
 from agents.agent_orchestrator import AgentProfile, AgentType, BaseAgent
-from agents.tools import general_tools, technical_tools, billing_tools, escalation_tools
+from agents.tools import general_tools, billing_tools, escalation_tools
 from core.model_observation import ObservedClient, model_events
 from core.env import compat_env_int
 from core.handoff import HandoffService, HandoffResult, explicit_handoff, handoff_reply
@@ -23,7 +23,7 @@ from agents.agent_orchestrator import AgentResponse
 
 
 def support_helpers():
-    return {**general_tools(), **technical_tools(), **billing_tools(), **escalation_tools()}
+    return {**general_tools(), **billing_tools(), **escalation_tools()}
 
 
 class AllRoleSkills:
@@ -148,9 +148,6 @@ class SingleSupportAgent(BaseAgent):
             for claim in re.finditer(completion, clause):
                 if not re.search(qualified, clause[:claim.start()]):
                     return True
-        return False
-
-    def _needs_escalation(self, content):
         return False
 
     def _build_system_prompt(self, req):

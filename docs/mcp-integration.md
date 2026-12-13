@@ -27,7 +27,7 @@ core/tool_contract → PolicyEngine → ActionService（写动作暂停在审批
 | `request_refund` / `request_cancel_order` | dangerous | 走 Policy 与审批，返回回执（completed / awaiting_approval / rejected / failed） |
 | `request_handoff` | dangerous | 创建模拟交接记录，理由码受限 |
 
-未开放：诊断类 helper（`lookup_error_code` 等）与内部探针；桥接用白名单拒绝（`403 tool_not_exposed`）。
+未开放：账单核验类 helper（`compare_amounts` 等）与内部探针；桥接用白名单拒绝（`403 tool_not_exposed`）。
 
 ## 安全模型
 
