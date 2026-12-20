@@ -1,4 +1,6 @@
 """Shared Agent tool runtime and request/response types for CartCare."""
+import asyncio
+
 from core.auth import Principal
 from core.content_guard import prompt_marker_hits
 from core.context_budget import compose_context, compress_messages, estimate_tokens, format_background
@@ -13,16 +15,21 @@ import logging
 import os
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 from anthropic import AsyncAnthropic
+from anthropic.types import Message
 
 from agents.tools import AgentToolSpec
 from core.intent_recognizer import IntentCategory, UrgencyLevel
 from core.llm_utils import extract_text_content
-from core.tool_contract import execute_tool, truncate_tool_payload, validate_tool_input
+from core.tool_contract import (
+    RiskLevel, ToolExecutionResult, execute_tool, truncate_tool_payload, validate_tool_input,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -233,8 +240,9 @@ class BaseAgent:
         step_records: List[Dict[str, Any]] = []
         steps = 0
         tokens = 0
-        previous_fingerprint: Optional[str] = None
-        repeats = 0
+        # Span model rounds within this request, including interleaved tool calls.
+        # A custom threshold above six must still catch consecutive duplicates.
+        recent_calls: deque[str] = deque(maxlen=max(6, self._harness.duplicate_call_limit))
         stop_reason: Optional[StopReason] = None
         # Step, token and duplicate limits belong to the loop-control component;
         # the evaluation-only ablation turns them off together.
@@ -287,9 +295,6 @@ class BaseAgent:
             model_step = new_model_step(round_no, model=self._model)
             step_records.append(model_step)
             self._last_steps = list(step_records)
-            await emit_event(req.on_event, STEP, {
-                "step": round_no, "model": self._model, "phase": "started"})
-
             async def finish_step(stop: Optional[str] = None) -> None:
                 """Publish what this step already recorded; no prompt or text."""
                 await emit_event(req.on_event, STEP, {
@@ -300,21 +305,8 @@ class BaseAgent:
                     "stop_reason": stop,
                 })
 
-            model_start = time.monotonic()
-            try:
-                resp = await self._client.messages.create(**request_kwargs)
-            except Exception as exc:
-                model_step["error_type"] = type(exc).__name__
-                raise
-            finally:
-                model_step["latency_ms"] = round(
-                    (time.monotonic() - model_start) * 1000, 1)
-            usage = getattr(resp, "usage", None)
-            if usage is not None:
-                model_step["input_tokens"] = int(
-                    getattr(usage, "input_tokens", 0) or 0)
-                model_step["output_tokens"] = int(
-                    getattr(usage, "output_tokens", 0) or 0)
+            resp = await self._run_model_step(req, request_kwargs, model_step)
+            if model_step["input_tokens"] is not None:
                 tokens += model_step["input_tokens"] + model_step["output_tokens"]
             tool_uses = [block for block in (resp.content or []) if self._block_type(block) == "tool_use"]
             if not tool_uses:
@@ -334,192 +326,67 @@ class BaseAgent:
 
             messages.append({"role": "assistant", "content": resp.content})
             tool_results = []
+            calls = []
             for block in tool_uses:
                 name = self._block_value(block, "name")
-                tool_use_id = self._block_value(block, "id")
                 args = self._block_value(block, "input")
-                if args is None:
-                    args = {}
-                spec = tools.get(name)
-                fingerprint = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
-                if fingerprint == previous_fingerprint:
-                    repeats += 1
-                else:
-                    previous_fingerprint, repeats = fingerprint, 1
-                if duplicate_limit is not None and repeats >= duplicate_limit:
-                    stop_reason = StopReason.LOOP_DETECTED
+                calls.append((name, self._block_value(block, "id"),
+                              {} if args is None else args, tools.get(name)))
+
+            def admit_calls():
+                nonlocal steps
+                for name, tool_use_id, args, spec in calls:
+                    fingerprint = f"{name}:{json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)}"
+                    recent_calls.append(fingerprint)
+                    refusal = None
+                    if duplicate_limit is not None and recent_calls.count(fingerprint) >= duplicate_limit:
+                        refusal = StopReason.LOOP_DETECTED
+                    elif max_steps is not None and steps >= max_steps:
+                        refusal = StopReason.BUDGET_EXHAUSTED
+                    else:
+                        steps += 1
+                    yield name, tool_use_id, args, spec, refusal
+                    if refusal is not None:
+                        break
+
+            # A write, a dangerous action, or an unknown tool anywhere in the
+            # round keeps the original step-by-step execution and publication.
+            admitted = admit_calls()
+            parallel_results = None
+            if len(calls) > 1 and all(spec is not None and spec.risk_level is RiskLevel.READ
+                                      for _, _, _, spec in calls):
+                planned = list(admitted)
+                reads = [(spec, args) for _, _, args, spec, refusal in planned if refusal is None]
+                admitted = iter(planned)
+                if len(reads) > 1:
+                    parallel_results = iter(await self._execute_read_batch(req, reads))
+
+            for name, tool_use_id, args, spec, refusal in admitted:
+                if refusal is not None:
+                    stop_reason = refusal
                     skipped = self._skipped_trace(req, name, tool_use_id, args,
-                                                  "loop_detected", spec)
+                                                  stop_reason.value, spec)
                     tool_traces.append(skipped)
                     skipped_summary = summarize_tool_trace(skipped)
                     model_step["tools"].append(skipped_summary)
-                    # The trace records the refused call; the stream must agree.
                     await emit_event(req.on_event, TOOL, {"step": round_no, **skipped_summary})
                     model_step["stop_reason"] = stop_reason.value
                     self._last_tools_used = list(tools_used)
                     self._last_tool_traces = list(tool_traces)
                     break
-                if max_steps is not None and steps >= max_steps:
-                    stop_reason = StopReason.BUDGET_EXHAUSTED
-                    skipped = self._skipped_trace(req, name, tool_use_id, args,
-                                                  "budget_exhausted", spec)
-                    tool_traces.append(skipped)
-                    skipped_summary = summarize_tool_trace(skipped)
-                    model_step["tools"].append(skipped_summary)
-                    # The trace records the refused call; the stream must agree.
-                    await emit_event(req.on_event, TOOL, {"step": round_no, **skipped_summary})
-                    model_step["stop_reason"] = stop_reason.value
-                    self._last_tools_used = list(tools_used)
-                    self._last_tool_traces = list(tool_traces)
-                    break
-                steps += 1
-                call_success = True
-                result_success: Optional[bool] = None
-                error_text = ""
-                error_code: Optional[str] = None
-                error_type: Optional[str] = None
-                retryable = False
-                risk_level = spec.risk_level.value if spec else "unknown"
-                validated_input: Optional[Dict[str, Any]] = None
-                tool_latency_ms = 0.0
-                tool_attempts = 0
-                tool_timeout_s: Optional[float] = None
-                aux_model_calls = 0
-                if spec is None:
-                    call_success = False
-                    result: Any = {"success": False, "error": f"工具不在 {self.agent_type.value} Agent 白名单中"}
-                    error_text = result["error"]
-                    error_code = "tool_not_allowed"
-                    error_type = "permission"
+                risk_level = spec.risk_level.value if spec else None
+                if parallel_results is None:
+                    result, execution, aux_model_calls = await self._execute_tool_call(req, spec, args)
                 else:
-                    events_before_tool = len(model_events.get() or ())
-                    execution = await execute_tool(
-                        spec, args, lambda: spec.handler(req, args),
-                        timeout_s=self._harness.tool_timeout_s)
-                    aux_model_calls = max(0, len(model_events.get() or ())
-                                          - events_before_tool)
-                    result = execution.agent_payload()
-                    call_success = execution.success
-                    error_code = execution.error_code
-                    error_type = execution.error_type
-                    retryable = execution.retryable
-                    error_text = execution.error or ""
-                    validated_input = execution.validated_input
-                    tool_latency_ms = execution.latency_ms
-                    tool_attempts = execution.attempts
-                    tool_timeout_s = execution.timeout_s
-                    if execution.attempts > 0:
-                        tools_used.append(name)
-                    if isinstance(result, dict) and "success" in result:
-                        result_success = bool(result.get("success"))
-                if not error_text and isinstance(result, dict):
-                    detail = result.get("error", "")
-                    error_text = str(detail.get("message", "") if isinstance(detail, dict) else detail or "")
-                action_result = None
-                if risk_level == "dangerous" and isinstance(result, dict):
-                    action = result.get("action") if isinstance(result.get("action"), dict) else {}
-                    policy = action.get("policy_decision") if isinstance(action.get("policy_decision"), dict) else {}
-                    execution_result = action.get("execution_result") if isinstance(action.get("execution_result"), dict) else {}
-                    action_result = {
-                        "action_id": result.get("action_id"),
-                        "status": result.get("status"),
-                        "error_code": result.get("error_code"),
-                        "policy_decision": policy.get("decision"),
-                        "reason_code": policy.get("reason_code"),
-                        "policy_version": action.get("policy_version"),
-                        "execution_simulated": execution_result.get("simulated"),
-                        "reused": bool(result.get("reused")),
-                    }
-                business_result = None
-                if isinstance(result, dict) and result.get("source") == "business_provider" and isinstance(result.get("data"), dict):
-                    business_result = {key: result["data"][key] for key in (
-                        "order_id", "product_id", "shipment_id", "refund_id", "status",
-                        "available_quantity", "total_amount", "amount",
-                    ) if key in result["data"]}
-                retrieval_hits = None
-                if name == "search_knowledge_base" and isinstance(result, dict) and isinstance(result.get("results"), list):
-                    retrieval_hits = [{key: item[key] for key in (
-                        "document_id", "title", "source", "policy_version", "chunk_index", "score", "content", "citation",
-                        "injection_flags"
-                    ) if key in item} for item in result["results"] if isinstance(item, dict)]
-                # Deterministic helper outputs only; never retain raw context or prompts.
-                helper_result = None
-                if name in {
-                    "inspect_request_context", "suggest_required_fields",
-                    "check_billing_fields", "compare_amounts",
-                    "create_handoff_summary",
-                } and isinstance(result, dict):
-                    helper_result = {key: result[key] for key in (
-                        "intent", "intent_group", "urgency", "intent_confidence", "entities",
-                        "context_available", "requested_focus", "required_fields", "known_entities",
-                        "error_code", "fields", "missing_fields",
-                        "can_confirm_refund", "reason", "success", "error", "amount_a", "amount_b",
-                        "difference", "interpretation", "request_id", "sensitive_data_required",
-                    ) if key in result}
-                model_payload = truncate_tool_payload(
-                    result, self._harness.max_tool_result_chars)
-                truncated = (isinstance(model_payload, dict)
-                             and model_payload.get("truncated") is True)
-                tool_traces.append(
-                    {
-                        "request_id": req.request_id,
-                        "agent_type": self.agent_type.value,
-                        "tool_name": name,
-                        "risk_level": risk_level,
-                        "tool_use_id": tool_use_id,
-                        "input": dict(args) if isinstance(args, dict) else args,
-                        "validated_input": validated_input,
-                        "success": call_success,
-                        "result_success": result_success,
-                        "error_code": error_code,
-                        "error_type": error_type,
-                        "retryable": retryable,
-                        "suggested_action": (result.get("suggested_action")
-                                             if isinstance(result, dict) else None),
-                        "latency_ms": round(tool_latency_ms, 1),
-                        "attempts": tool_attempts,
-                        "timeout_s": tool_timeout_s,
-                        "cached": bool(result.get("cached")) if isinstance(result, dict) else False,
-                        "reranked": bool(result.get("reranked")) if isinstance(result, dict) else False,
-                        "rerank_status": result.get("rerank_status") if isinstance(result, dict) else None,
-                        "retrieval_status": result.get("retrieval_status") if isinstance(result, dict) else None,
-                        "citations": result.get("citations", []) if isinstance(result, dict) else [],
-                        "action_result": action_result,
-                        "handoff_result": {k: v for k, v in result.items() if k != "success"}
-                            if name == "request_handoff" and isinstance(result, dict) else None,
-                        "business_result": business_result,
-                        "retrieval_hits": retrieval_hits,
-                        "helper_result": helper_result,
-                        "error": error_text,
-                        "truncated": truncated,
-                    }
-                )
-                tool_summary = summarize_tool_trace(tool_traces[-1],
-                                                    aux_model_calls=aux_model_calls)
+                    result, execution, aux_model_calls = next(parallel_results)
+                if execution.attempts > 0:
+                    tools_used.append(name)
+                trace, model_payload = self._build_tool_trace(
+                    req, name, tool_use_id, args, risk_level, execution, result)
+                tool_traces.append(trace)
+                tool_summary = summarize_tool_trace(trace, aux_model_calls=aux_model_calls)
                 model_step["tools"].append(tool_summary)
-                tool_event = {"step": round_no, **tool_summary}
-                if prompt_marker_hits(json.dumps(tool_event, ensure_ascii=False,
-                                                 default=str)):
-                    # The model chose these argument values; the H6-2 echo guard only
-                    # covered the answer. Do not put internal instructions on the wire.
-                    tool_event["parameter_summary"] = {"redacted": "prompt_marker"}
-                await emit_event(req.on_event, TOOL, tool_event)
-                if action_result is not None:
-                    await emit_event(req.on_event, POLICY, {
-                        "step": round_no,
-                        "tool_name": name,
-                        "action_id": action_result.get("action_id"),
-                        "decision": action_result.get("policy_decision"),
-                        "reason_code": action_result.get("reason_code"),
-                        "status": action_result.get("status"),
-                    })
-                    if action_result.get("status") == "awaiting_approval":
-                        await emit_event(req.on_event, APPROVAL, {
-                            "step": round_no,
-                            "tool_name": name,
-                            "action_id": action_result.get("action_id"),
-                            "status": "awaiting_approval",
-                        })
+                await self._emit_tool_events(req, round_no, name, tool_summary, trace["action_result"])
                 # Persist incrementally so a later provider failure still
                 # exposes the tool attempt in the error response and trace API.
                 self._last_tools_used = list(tools_used)
@@ -550,6 +417,196 @@ class BaseAgent:
         if receipt is not None:
             return receipt
         return "本次处理已达到工具调用上限，已停止继续尝试。请补充必要信息或稍后重试。"
+
+    async def _run_model_step(
+        self, req: Request, request_kwargs: Dict[str, Any], model_step: Dict[str, Any],
+    ) -> Message:
+        await emit_event(req.on_event, STEP, {
+            "step": model_step["step"], "model": self._model, "phase": "started"})
+
+        model_start = time.monotonic()
+        try:
+            resp = await self._client.messages.create(**request_kwargs)
+        except Exception as exc:
+            model_step["error_type"] = type(exc).__name__
+            raise
+        finally:
+            model_step["latency_ms"] = round(
+                (time.monotonic() - model_start) * 1000, 1)
+        usage = getattr(resp, "usage", None)
+        if usage is not None:
+            model_step["input_tokens"] = int(
+                getattr(usage, "input_tokens", 0) or 0)
+            model_step["output_tokens"] = int(
+                getattr(usage, "output_tokens", 0) or 0)
+        return resp
+
+    async def _execute_read_batch(
+        self, req: Request, reads: list[tuple[AgentToolSpec, Any]],
+    ) -> list[tuple[Any, ToolExecutionResult, int]]:
+        request_events = model_events.get()
+        per_tool_events = [[] for _ in reads]
+
+        async def run(spec, args, events):
+            # A copied ContextVar would still reference the request's mutable list.
+            token = model_events.set(events if request_events is not None else None)
+            try:
+                return await self._execute_tool_call(req, spec, args)
+            finally:
+                model_events.reset(token)
+
+        tasks = [asyncio.create_task(run(spec, args, events))
+                 for (spec, args), events in zip(reads, per_tool_events)]
+        batch = asyncio.gather(*tasks)
+        try:
+            # Keep cancellation in this method so each child receives it once
+            # and can finish its own cleanup before the turn exits.
+            return await asyncio.shield(batch)
+        except BaseException:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(batch, *tasks, return_exceptions=True)
+            raise
+        finally:
+            if request_events is not None:
+                for events in per_tool_events:
+                    request_events.extend(events)
+
+    async def _execute_tool_call(
+        self, req: Request, spec: Optional[AgentToolSpec], args: Any,
+    ) -> Tuple[Any, ToolExecutionResult, int]:
+        if spec is None:
+            error = f"工具不在 {self.agent_type.value} Agent 白名单中"
+            result = {"success": False, "error": error}
+            execution = ToolExecutionResult(
+                success=False, error=error, error_code="tool_not_allowed", error_type="permission")
+            return result, execution, 0
+
+        events_before_tool = len(model_events.get() or ())
+        execution = await execute_tool(
+            spec, args, partial(spec.handler, req, args),
+            timeout_s=self._harness.tool_timeout_s)
+        aux_model_calls = max(0, len(model_events.get() or ()) - events_before_tool)
+        return execution.agent_payload(), execution, aux_model_calls
+
+    def _build_tool_trace(
+        self, req: Request, name: str, tool_use_id: str, args: Any,
+        risk_level: Optional[str], execution: ToolExecutionResult, result: Any,
+    ) -> Tuple[Dict[str, Any], Any]:
+        result_success = None
+        if risk_level is not None and isinstance(result, dict) and "success" in result:
+            result_success = bool(result.get("success"))
+        error_text = execution.error or ""
+        if not error_text and isinstance(result, dict):
+            detail = result.get("error", "")
+            error_text = str(detail.get("message", "") if isinstance(detail, dict) else detail or "")
+        action_result = None
+        if risk_level == "dangerous" and isinstance(result, dict):
+            action = result.get("action") if isinstance(result.get("action"), dict) else {}
+            policy = action.get("policy_decision") if isinstance(action.get("policy_decision"), dict) else {}
+            execution_result = action.get("execution_result") if isinstance(action.get("execution_result"), dict) else {}
+            action_result = {
+                "action_id": result.get("action_id"),
+                "status": result.get("status"),
+                "error_code": result.get("error_code"),
+                "policy_decision": policy.get("decision"),
+                "reason_code": policy.get("reason_code"),
+                "policy_version": action.get("policy_version"),
+                "execution_simulated": execution_result.get("simulated"),
+                "reused": bool(result.get("reused")),
+            }
+        business_result = None
+        if isinstance(result, dict) and result.get("source") == "business_provider" and isinstance(result.get("data"), dict):
+            business_result = {key: result["data"][key] for key in (
+                "order_id", "product_id", "shipment_id", "refund_id", "status",
+                "available_quantity", "total_amount", "amount",
+            ) if key in result["data"]}
+        retrieval_hits = None
+        if name == "search_knowledge_base" and isinstance(result, dict) and isinstance(result.get("results"), list):
+            retrieval_hits = [{key: item[key] for key in (
+                "document_id", "title", "source", "policy_version", "chunk_index", "score", "content", "citation",
+                "injection_flags"
+            ) if key in item} for item in result["results"] if isinstance(item, dict)]
+        # Deterministic helper outputs only; never retain raw context or prompts.
+        helper_result = None
+        if name in {
+            "inspect_request_context", "suggest_required_fields",
+            "check_billing_fields", "compare_amounts",
+            "create_handoff_summary",
+        } and isinstance(result, dict):
+            helper_result = {key: result[key] for key in (
+                "intent", "intent_group", "urgency", "intent_confidence", "entities",
+                "context_available", "requested_focus", "required_fields", "known_entities",
+                "error_code", "fields", "missing_fields",
+                "can_confirm_refund", "reason", "success", "error", "amount_a", "amount_b",
+                "difference", "interpretation", "request_id", "sensitive_data_required",
+            ) if key in result}
+        model_payload = truncate_tool_payload(
+            result, self._harness.max_tool_result_chars)
+        truncated = (isinstance(model_payload, dict)
+                     and model_payload.get("truncated") is True)
+        trace = {
+            "request_id": req.request_id,
+            "agent_type": self.agent_type.value,
+            "tool_name": name,
+            "risk_level": risk_level if risk_level is not None else "unknown",
+            "tool_use_id": tool_use_id,
+            "input": dict(args) if isinstance(args, dict) else args,
+            "validated_input": execution.validated_input,
+            "success": execution.success,
+            "result_success": result_success,
+            "error_code": execution.error_code,
+            "error_type": execution.error_type,
+            "retryable": execution.retryable,
+            "suggested_action": (result.get("suggested_action")
+                                 if isinstance(result, dict) else None),
+            "latency_ms": round(execution.latency_ms, 1),
+            "attempts": execution.attempts,
+            "timeout_s": execution.timeout_s,
+            "cached": bool(result.get("cached")) if isinstance(result, dict) else False,
+            "reranked": bool(result.get("reranked")) if isinstance(result, dict) else False,
+            "rerank_status": result.get("rerank_status") if isinstance(result, dict) else None,
+            "retrieval_status": result.get("retrieval_status") if isinstance(result, dict) else None,
+            "citations": result.get("citations", []) if isinstance(result, dict) else [],
+            "action_result": action_result,
+            "handoff_result": {k: v for k, v in result.items() if k != "success"}
+                if name == "request_handoff" and isinstance(result, dict) else None,
+            "business_result": business_result,
+            "retrieval_hits": retrieval_hits,
+            "helper_result": helper_result,
+            "error": error_text,
+            "truncated": truncated,
+        }
+        return trace, model_payload
+
+    async def _emit_tool_events(
+        self, req: Request, round_no: int, name: str, tool_summary: Dict[str, Any],
+        action_result: Optional[Dict[str, Any]],
+    ) -> None:
+        tool_event = {"step": round_no, **tool_summary}
+        if prompt_marker_hits(json.dumps(tool_event, ensure_ascii=False,
+                                         default=str)):
+            # The model chose these argument values; the H6-2 echo guard only
+            # covered the answer. Do not put internal instructions on the wire.
+            tool_event["parameter_summary"] = {"redacted": "prompt_marker"}
+        await emit_event(req.on_event, TOOL, tool_event)
+        if action_result is not None:
+            await emit_event(req.on_event, POLICY, {
+                "step": round_no,
+                "tool_name": name,
+                "action_id": action_result.get("action_id"),
+                "decision": action_result.get("policy_decision"),
+                "reason_code": action_result.get("reason_code"),
+                "status": action_result.get("status"),
+            })
+            if action_result.get("status") == "awaiting_approval":
+                await emit_event(req.on_event, APPROVAL, {
+                    "step": round_no,
+                    "tool_name": name,
+                    "action_id": action_result.get("action_id"),
+                    "status": "awaiting_approval",
+                })
 
     def _skipped_trace(self, req: Request, name: str, tool_use_id: str, args: Any,
                        code: str, spec: Optional[AgentToolSpec]) -> Dict[str, Any]:

@@ -15,6 +15,7 @@ Python 固定 3.12；Node 固定 24，无 npm 依赖和构建步骤。pytest 从
 | 链路 | 主要回归文件 |
 | --- | --- |
 | Agent / Tool Contract / 预算 / 错误反馈 | `test_agent_orchestrator.py`、`test_tool_contract.py`、`test_h3_1_loop_control.py`、`test_h3_2_structured_errors.py`、`test_h3_3_context_budget.py` |
+| 同轮只读并发、混合风险串行、结果顺序、辅助调用与取消 | `test_read_tool_concurrency.py` |
 | RAG / 发布 / 种子防篡改 | `test_rag_contract.py`、`test_knowledge_version_consistency.py`、`test_default_knowledge_publication.py` |
 | Memory / 并发 / 写回 | `test_memory_boundary.py`、`test_h4_3_memory_races.py`、`test_action_memory_consistency.py` |
 | 身份 / Provider / Policy / HITL | `test_auth_boundary.py`、`test_provider_safety.py`、`test_policy_engine.py`、`test_action_service.py` |

@@ -249,3 +249,38 @@ def test_write_tool_is_not_cancelled_by_step_timeout():
     result = run(runtime)
     assert result.tool_traces[0]["success"] is True
     assert result.tool_traces[0]["error_code"] is None
+
+
+def test_alternating_reads_stop_on_third_occurrence_in_six_calls():
+    order = {"name": "get_order", "input": {"order_id": "ORD-1001"}}
+    shipment = {"name": "get_shipment", "input": {"order_id": "ORD-1001"}}
+    runtime, model = runtime_with([{"tool_calls": [order, shipment]} for _ in range(3)])
+    result = run(runtime)
+    assert result.stop_reason == "loop_detected"
+    assert len(model.calls) == 3
+    assert result.tools_used == ["get_order", "get_shipment"] * 2
+    assert len(result.tool_traces) == 5
+    assert result.tool_traces[-1]["tool_name"] == "get_order"
+    assert result.tool_traces[-1]["error_code"] == "loop_detected"
+    assert result.steps[-1]["stop_reason"] == "loop_detected"
+
+
+def test_duplicate_history_expires_and_arguments_are_distinct():
+    calls = [{"name": "get_order", "input": {"order_id": f"ORD-{n}"}}
+             for n in (1, 2, 1, 3, 4, 5, 1)]
+    runtime, _ = runtime_with([{"tool_calls": calls}, {"text": "查询完成。"}])
+    result = run(runtime)
+    assert result.stop_reason == "completed"
+    assert result.tools_used == ["get_order"] * len(calls)
+
+
+def test_reordered_keys_are_the_same_tool_call_and_loop_beats_step_budget():
+    a = {"name": "compare_amounts", "input": {"amount_a": 1, "amount_b": 2}}
+    b = {"name": "get_order", "input": {"order_id": "ORD-1001"}}
+    reordered = {"name": "compare_amounts", "input": {"amount_b": 2, "amount_a": 1}}
+    runtime, _ = runtime_with([{"tool_calls": [a, b, reordered, b, a]}],
+                              harness=HarnessConfig(max_tool_steps=4))
+    result = run(runtime)
+    assert result.stop_reason == "loop_detected"
+    assert result.tool_traces[-1]["error_code"] == "loop_detected"
+    assert len(result.tools_used) == 4
