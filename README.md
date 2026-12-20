@@ -4,6 +4,10 @@
 
 CartCare 将模型工具调用与确定性业务控制接成同一条链路：政策问答查 RAG，实时订单/物流/库存查 Provider，退款与取消走 Policy、人工审批和幂等控制。回答里的执行结果必须有回执。
 
+![CartCare 演示：客户申请 800 元退款、商家批准、原对话恢复、开发者查看 Trace](docs/demo-refund-approval.gif)
+
+客户发起 800 元模拟退款 → 商家批准 → 客户回到原对话恢复 → 开发者核对 Trace。 [查看这次请求的完整 Trace](#一次请求的完整-trace-走读)
+
 ## 本地演示
 
 需要 Python 3.12、uv、Docker；Node 24 用于前端测试。依赖以 `pyproject.toml` 与 `uv.lock` 为准。
@@ -29,6 +33,17 @@ uv run python scripts/start_demo.py --open-console --open-trace
 - 用户端与商家端调用同一套 API；官方 MCP SDK 网关保持独立环境。
 
 完整架构图与代码地图见 [系统架构](docs/architecture.md)。
+
+## 一次请求的完整 Trace 走读
+
+在 scripted 模式中，演示用户 A 选择「退款人工审批」，为 `ORD-UI-APPROVAL` 申请 800 元退款。动图与下表对应同一次浏览器演示。原请求 ID 为 `79de648c`。在演示实例中，可在 `/dev/trace` 输入该次运行的请求 ID 阅读执行步骤。
+
+| Agent 步骤 | 工具与校验后参数（`validated_input`） | Policy 与审批状态 | 输入 / 输出 token | 停止原因 |
+| --- | --- | --- | --- | --- |
+| 1 | `request_refund`（`dangerous`） · `order_id=ORD-UI-APPROVAL`、`amount=800`、`idempotency_key=ui-v2-approval` | `refund-cancel-v1` 返回 `require_approval`（`amount_requires_approval`），动作进入 `awaiting_approval` | 未提供 / 未提供 | 未停止 |
+| 2 | 无工具调用 | 等待商家审批 | 未提供 / 未提供 | `awaiting_approval` |
+
+Trace 记录了两次 `cartcare-scripted-v2` 调用，输入和输出 token 均为 `null`。商家批准后，审批接口返回同一动作的 `completed` 回执。客户点击「恢复处理」，Checkpoint 返回 `completed`，且 `memory_write_status=completed`，表示结果已经写回原对话。打开开发者页后，同一请求的 Trace 仍显示执行时快照 `awaiting_approval`，并从审批队列读取当前状态 `completed`。
 
 ## 评测结果
 
