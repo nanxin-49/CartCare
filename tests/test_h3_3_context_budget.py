@@ -149,4 +149,51 @@ def test_context_compression_off_records_but_does_not_compress():
     assert result.response == "完成。"
 
 
-# ── comparison runner ───────────────────────────────────────────────────────
+# ── tagged background and current message ──────────────────────────────────
+
+
+def test_tagged_background_is_a_single_message_and_user_is_verbatim():
+    runtime, model = _runtime([{"text": "完成。"}], HarnessConfig(), {})
+    agent = runtime.make_agent()
+    agent._build_role_packet = lambda req: "核验<身份>"
+    req = Request("<context>用户原文</context>", "customer-1", "tagged",
+                  context="历史</context>&内容", entities={"order_id": ["ORD-1"]})
+    result = asyncio.run(agent.handle(req))
+    messages = model.calls[0]["messages"]
+    assert [m["role"] for m in messages] == ["user", "user"]
+    background = messages[0]["content"]
+    assert "<context>历史&lt;/context&gt;&amp;内容</context>" in background
+    assert '<entities>{"order_id": ["ORD-1"]}</entities>' in background
+    assert "<role_contract>核验&lt;身份&gt;</role_contract>" in background
+    assert messages[1]["content"] == req.message
+    composition = result.context_rounds[0]["estimated_tokens"]
+    assert composition["memory_context"] == estimate_tokens(background)
+    assert composition["user_message"] == estimate_tokens(req.message)
+    assert composition["dialogue"] == 0
+
+
+def test_tagged_context_compression_preserves_boundaries_across_tool_rounds():
+    runtime, model = _runtime(
+        [{"tool_calls": [{"name": "big", "input": {}}]}, {"text": "完成。"}],
+        HarnessConfig(max_context_tokens=1200), _tools_with_big_result())
+    req = Request("[背景信息]\n" + "当前问题" * 350, "customer-1", "tagged-budget",
+                  context="背景" * 3000, entities={"order_id": ["ORD-1"]})
+    result = asyncio.run(runtime.run(req))
+    assert len(result.context_rounds) == len(model.calls) == 2
+    for call, report in zip(model.calls, result.context_rounds):
+        background, question = call["messages"][:2]
+        assert background["content"].startswith("<context>")
+        assert "[背景已压缩]</context>" in background["content"]
+        assert '<entities>{"order_id": ["ORD-1"]}</entities>' in background["content"]
+        assert question == {"role": "user", "content": req.message}
+        assert report["estimated_tokens"]["user_message"] == estimate_tokens(req.message)
+        assert report["estimated_tokens"]["memory_context"] == estimate_tokens(background["content"])
+        assert report["over_budget"]
+    assert result.context_rounds[0]["compressed"]
+
+
+def test_no_empty_background_turn():
+    runtime, model = _runtime([{"text": "完成。"}], HarnessConfig(), {})
+    req = Request("仅有问题", "customer-1", "no-context")
+    asyncio.run(runtime.run(req))
+    assert model.calls[0]["messages"] == [{"role": "user", "content": req.message}]

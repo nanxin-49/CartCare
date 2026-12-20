@@ -1,7 +1,7 @@
 """Shared Agent tool runtime and request/response types for CartCare."""
 from core.auth import Principal
 from core.content_guard import prompt_marker_hits
-from core.context_budget import compose_context, compress_messages, estimate_tokens
+from core.context_budget import compose_context, compress_messages, estimate_tokens, format_background
 from core.harness import HarnessConfig
 from core.model_observation import model_events
 from core.step_trace import new_model_step, summarize_tool_trace
@@ -218,17 +218,13 @@ class BaseAgent:
             return s.encode("utf-8", errors="ignore").decode("utf-8")
 
         messages = []
-        if req.context:
-            messages.append({"role": "user", "content": f"[背景信息]\n{_clean(req.context)}"})
-            messages.append({"role": "assistant", "content": "好的，我已了解背景信息。"})
-        if req.entities:
-            entities_text = json.dumps(req.entities, ensure_ascii=False)
-            messages.append({"role": "user", "content": f"[结构化实体]\n{_clean(entities_text)}"})
-            messages.append({"role": "assistant", "content": "好的，我会结合这些结构化实体处理。"})
-        role_packet = self._build_role_packet(req)
-        if role_packet:
-            messages.append({"role": "user", "content": f"[角色输入契约]\n{_clean(role_packet)}"})
-            messages.append({"role": "assistant", "content": "好的，我会按照该角色的输入和输出契约处理。"})
+        background = format_background(
+            _clean(req.context or ""),
+            _clean(json.dumps(req.entities, ensure_ascii=False)) if req.entities else "",
+            _clean(self._build_role_packet(req) or ""),
+        )
+        if background:
+            messages.append({"role": "user", "content": background})
         messages.append({"role": "user", "content": _clean(req.message)})
 
         tools = self.get_tools()

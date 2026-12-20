@@ -8,15 +8,48 @@ from __future__ import annotations
 import copy
 import json
 import math
+import re
+from html import escape, unescape
 from typing import Any
 
-BACKGROUND_PREFIXES = ("[背景信息]", "[结构化实体]", "[角色输入契约]")
+TAGS = ("context", "entities", "role_contract")
+TAGGED_SECTION = re.compile(r"<(context|entities|role_contract)>([^<]*)</\1>")
+BACKGROUND_PREFIXES = tuple(f"<{tag}>" for tag in TAGS) + (
+    "[背景信息]", "[结构化实体]", "[角色输入契约]",
+)
 TOOL_RESULT_KEEP = ("success", "error_code", "error_type", "retryable",
                     "suggested_action", "retrieval_status", "answer_guidance",
                     "status", "action_id", "refund_id")
 TOOL_PREVIEW_CHARS = 200
 BACKGROUND_KEEP_CHARS = 400
 DIALOGUE_KEEP_CHARS = 300
+
+
+def format_background(context: str, entities: str, role_contract: str) -> str:
+    """Keep untrusted text inside its section and the current request separate."""
+    return "\n".join(
+        f"<{tag}>{escape(value, quote=False)}</{tag}>"
+        for tag, value in zip(TAGS, (context, entities, role_contract)) if value
+    )
+
+
+def _compress_background(text: str) -> str:
+    marker = "[背景已压缩]"
+    if text.startswith("["):
+        return text if text.endswith(marker) else text[:BACKGROUND_KEEP_CHARS] + "\n" + marker
+    # The formatter escapes every literal '<' in a value. Cut decoded text
+    # only, retaining the closing tags and short sections such as order IDs.
+    sections = TAGGED_SECTION.findall(text)
+    if not sections:
+        return text
+    share = BACKGROUND_KEEP_CHARS // len(sections)
+    values = {}
+    for tag, encoded in sections:
+        value = unescape(encoded)
+        if len(value) > share and not value.endswith(marker):
+            value = value[:share] + marker
+        values[tag] = value
+    return format_background(*(values.get(tag, "") for tag in TAGS))
 
 
 def estimate_tokens(text: str | None) -> int:
@@ -41,7 +74,7 @@ def _block_tokens(block: Any) -> int:
 
 def _last_user_index(messages: list[dict]) -> int | None:
     for index in range(len(messages) - 1, -1, -1):
-        if isinstance(messages[index].get("content"), str):
+        if messages[index].get("role") == "user" and isinstance(messages[index].get("content"), str):
             return index
     return None
 
@@ -66,10 +99,10 @@ def compose_context(messages: list[dict], *, system: str = "",
     for index, message in enumerate(messages):
         content = message.get("content")
         if isinstance(content, str):
-            if content.startswith(BACKGROUND_PREFIXES):
-                memory += estimate_tokens(content)
-            elif index == current:
+            if index == current:
                 user += estimate_tokens(content)
+            elif content.startswith(BACKGROUND_PREFIXES):
+                memory += estimate_tokens(content)
             else:
                 dialogue += estimate_tokens(content)
             continue
@@ -155,9 +188,10 @@ def _apply(messages: list[dict], index: int, kind: str) -> bool:
         message["content"] = new_blocks
         return changed
     if kind == "background":
-        if content.endswith("[背景已压缩]"):
+        shortened = _compress_background(content)
+        if estimate_tokens(shortened) >= estimate_tokens(content):
             return False
-        message["content"] = content[:BACKGROUND_KEEP_CHARS] + "\n[背景已压缩]"
+        message["content"] = shortened
         return True
     if kind == "dialogue":
         if content.endswith("[已压缩]"):
