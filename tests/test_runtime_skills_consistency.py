@@ -44,10 +44,10 @@ def dynamic(message):
     return sdk.calls[0]['system'].split('[动态 Skills]\n',1)[1]
 
 
-def test_runtime_loads_only_three_real_skills_and_ignores_legacy_role_labels():
+def test_runtime_loads_only_commerce_skills_and_ignores_legacy_role_labels():
     manager,sdk,runtime,req,result = capture('退款')
-    assert not manager.errors and len(manager.skills)==3
-    assert {Path(s.path).parent.name for s in manager.skills} == {'billing_support','general_customer_service','technical_support'}
+    assert not manager.errors and len(manager.skills)==2
+    assert {Path(s.path).parent.name for s in manager.skills} == {'billing_support','general_customer_service'}
     assert manager.prompt_for('退款','support') == ''
     assert '账单退款处理规范' in AllRoleSkills(manager).prompt_for('退款','support')
     assert '账单退款处理规范' in sdk.calls[0]['system']
@@ -84,19 +84,19 @@ def test_general_single_static_live_action_and_owner_boundaries_reach_sdk():
         assert text in prompt
 
 
-def test_technical_does_not_offer_unimplemented_password_or_real_escalation():
-    prompt = dynamic('401 登录失败')
-    assert '可以建议重置密码或重新授权' not in prompt
-    for text in ('SingleSupportAgent','未实现密码重置','不能单独证明','模拟记录','request_handoff'):
-        assert text in prompt
+def test_retired_technical_support_skill_never_reaches_sdk():
+    """The multi-agent era technical-support skill is not part of the commerce agent."""
+    manager,sdk,_,_,_ = capture('401 登录失败 接口500 webhook 部署')
+    assert all(s.name != '技术支持处理规范' for s in manager.skills)
+    assert '技术支持处理规范' not in sdk.calls[0]['system']
 
 
-def test_all_three_skills_critical_boundaries_survive_actual_default_budget():
+def test_all_skills_critical_boundaries_survive_actual_default_budget():
     manager,sdk,_,_,_ = capture('订单退款接口500发票会员')
     system = sdk.calls[0]['system']
-    for name in ('账单退款处理规范','通用客服接待规范','技术支持处理规范'):
+    for name in ('账单退款处理规范','通用客服接待规范'):
         assert name in system
-    for text in ('order.total_amount','review_customers','未实现会员与积分','未实现密码重置'):
+    for text in ('order.total_amount','review_customers','未实现会员与积分'):
         assert text in system
     assert all(len(s.content)<=3200 for s in manager.skills)
     assert sum(len(s.to_prompt_block()) for s in manager.skills)+4 <= manager.max_prompt_chars
