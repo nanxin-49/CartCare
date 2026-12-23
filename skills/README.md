@@ -4,13 +4,14 @@ CartCare 启动时从 `CARTCARE_SKILLS_DIR`（默认仓库 `skills`；兼容旧�
 
 Skills 只提供解释和参数收集指导，不能代替 Provider 动态事实、PolicyEngine/ActionService 的资格、金额、权限或审批控制。当前知识正文及模拟交接/退款能力边界为准；没有证据不补全未接入商城能力或外部业务规则。默认总预算5000、单 Skill 正文上限3200字符；重要边界靠前，修改后应验证真实注入而非只搜索文本。本轮 API保持停止，不调用实际 reload 接口。
 
-当前内置三类 Skills：
+当前内置两类 Skills：
 
 ```text
 skills/general_customer_service/SKILL.md  # 单客服：接待、澄清、事实边界和模拟交接
-skills/technical_support/SKILL.md         # 技术支持：故障排查、接口错误、部署配置和安全边界
 skills/billing_support/SKILL.md           # 退款解释、受控动作及未接入账单能力边界
 ```
+
+多 Agent 时期的 `technical_support`（接口报错、部署、webhook 等排查）与电商客服无关，已随旧技术支持工具一起移除。
 
 ## Skill 文件格式
 
@@ -24,10 +25,10 @@ skills/<skill_name>/SKILL.md
 
 ```markdown
 ---
-name: 技术支持处理规范
-description: SingleSupportAgent 的故障排查方向和模拟交接边界
-keywords: 报错,错误,接口,API,部署,超时,500,401,日志
-agents: technical
+name: 账单退款处理规范
+description: SingleSupportAgent 的退款解释和受控动作边界
+keywords: 退款,退钱,发票,扣款
+agents: billing
 enabled: true
 ---
 ```
@@ -43,7 +44,7 @@ enabled: true
 ## 编写要求
 
 - 重要规则放在文档前半部分，因为过长内容会按 prompt 预算截断。
-- 一类 Skill 只描述一类职责，不要把技术、账单、通用客服规则混在一个文件里。
+- 一类 Skill 只描述一类职责，不要把账单和通用客服规则混在一个文件里。
 - 必须包含“角色定位”“处理流程”“升级条件”“禁止事项”等稳定章节。
 - 对用户隐私、支付、密码、验证码、API Key、Token 等敏感信息必须写明禁止收集或禁止公开。
 - 无法确认时明确缺少证据；“通常”“预计”也不能用来补充不存在的资金到账、发票、订阅或会员承诺。

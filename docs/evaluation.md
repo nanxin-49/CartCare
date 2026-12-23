@@ -1,4 +1,8 @@
-# 验收证据与历史归档
+# 评测结果、验收证据与历史归档
+
+## 开发集评测结果
+
+真实模型的开发集对照结果按日期放在 [`eval-results/`](eval-results/)，每轮一个脱敏的 `summary.json`：[2026-12-13](eval-results/2026-12-13/summary.json)、[2026-12-20](eval-results/2026-12-20/summary.json)、[2026-12-22～23](eval-results/2026-12-23/summary.json)。三轮对比和解读口径见 [README 评测结果](../README.md#评测结果)。新结果写新的日期目录，旧结果不改。
 
 ## 退款闭环与干净启动验收
 
