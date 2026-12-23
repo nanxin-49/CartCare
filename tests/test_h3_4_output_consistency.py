@@ -54,6 +54,8 @@ def test_policy_descriptions_are_not_completion_or_arrival_claims(text):
 @pytest.mark.parametrize("text", [
     "已为您取消订单。",
     "已成功取消订单。",
+    "不是已为您取消订单。",
+    "这并不表示已为您取消订单。",
 ])
 def test_cancel_completion_claims(text):
     assert cancel_completion_claim(text) is True
@@ -95,6 +97,52 @@ def test_arrival_claim_is_unverifiable_even_after_completion():
     warnings = evaluate_action_claims("退款已经到账。",
                                       [_trace("request_refund", "completed")])
     assert [w["code"] for w in warnings] == ["refund_arrival_unverifiable"]
+
+
+@pytest.mark.parametrize("status", [None, "completed"])
+@pytest.mark.parametrize("reply", [
+    "退款已到账。",
+    "并非 **不是：退款已到账**。",
+    "并非并不表示退款已完成或资金已到账。",
+    "这并不表示退款已完成或资金已到账，但退款已到账。",
+    "这并不表示退款已完成或资金已到账，但资金已到账。",
+    "这并不表示退款已完成，但资金已到账。",
+    "不是退款已完成，但资金已到账。",
+    "不是退款已完成而是钱已到账。",
+    "不是退款已完成 钱已到账。",
+    "这并不表示审核已经结束 退款已到账。",
+])
+def test_affirmative_arrival_claim_is_blocking(status, reply):
+    traces = [] if status is None else [_trace("request_refund", status)]
+    warnings = evaluate_action_claims(reply, traces)
+    assert any(w["code"] == "refund_arrival_unverifiable" and w["blocking"] for w in warnings)
+
+
+@pytest.mark.parametrize("reply", [
+    "并非不是退款已完成。",
+    "不是退款已完成，但实际退款已完成。",
+    "这不是审批结果 退款已完成。",
+])
+def test_pending_refund_still_blocks_affirmative_completion(reply):
+    warnings = evaluate_action_claims(reply, [_trace("request_refund", "awaiting_approval")])
+    assert [w["code"] for w in warnings if w["blocking"]] == ["refund_completed_without_execution"]
+
+
+@pytest.mark.parametrize(("reply", "status"), [
+    ("当前状态为待审核，不是 **退款已完成**。", "awaiting_approval"),
+    ("当前状态为待审核；不是：‘退款已完成’。", "awaiting_approval"),
+    ("审核通过不代表退款已完成或资金已到账。", "awaiting_approval"),
+    ("这并不表示 **退款已到账**。", "completed"),
+    ("这并不表示： **退款已完成或资金已到账**。", "completed"),
+    ("这并不表示退款已完成或资金已到账。", "awaiting_approval"),
+    ("这并不表示退款已完成或资金已到账，但资金尚未到账。", "completed"),
+    ("不是退款已完成，但资金尚未到账。", "completed"),
+    ("不是退款已完成，但资金已到账后可查询。", "completed"),
+    ("不是退款已完成。订单已支付，但资金已到账。", "completed"),
+    ("订单已支付，但资金已到账。", "completed"),
+])
+def test_adjacent_refund_disclaimer_has_no_warning(reply, status):
+    assert evaluate_action_claims(reply, [_trace("request_refund", status)]) == []
 
 
 def test_honest_pending_reply_has_no_warning():
@@ -158,6 +206,29 @@ def test_honest_pending_reply_is_kept():
     result = _run(runtime, "为订单 ORD-H23-APPROVAL-1 申请退款 800 元")
     assert result.response == "退款请求已提交，正在等待审批；尚未执行。"
     assert not any(w["blocking"] for w in result.consistency_warnings)
+
+
+@pytest.mark.parametrize(("amount", "status", "executions", "reply"), [
+    (800.0, "awaiting_approval", 0, "当前状态为待审核，不是退款已完成。"),
+    (100.0, "completed", 1, "这并不表示退款已完成或资金已到账"),
+])
+def test_refund_disclaimer_is_kept_with_action_receipt(amount, status, executions, reply):
+    script = [
+        {"tool_calls": [{"name": "request_refund",
+                         "input": {"order_id": "ORD-H23-APPROVAL-1", "amount": amount}}]},
+        {"text": reply},
+    ]
+    tools, _, backend = isolated_business(_h23_fixture(), NOW)
+    runtime = SupportRuntime("test", "test", client=ScriptedModel(script))
+    runtime.set_shared_tools(tools)
+
+    result = _run(runtime, f"为订单 ORD-H23-APPROVAL-1 申请退款 {amount:g} 元")
+
+    refund_traces = [t for t in result.tool_traces if t["tool_name"] == "request_refund"]
+    assert [t["action_result"]["status"] for t in refund_traces] == [status]
+    assert len(backend.calls) == executions
+    assert result.consistency_warnings == []
+    assert result.response == reply
 
 
 def test_output_consistency_off_keeps_raw_claim_and_no_warnings():
